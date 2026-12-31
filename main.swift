@@ -77,10 +77,34 @@ struct Failure: LocalizedError {
 }
 
 enum Installation {
-    static var isInDownloads: Bool {
+    static var needsMove: Bool {
         let path = Bundle.main.bundlePath
         // macOS runs a downloaded app from a temporary read-only copy until it has been moved out of Downloads.
         return path.contains("/AppTranslocation/") || path.hasPrefix(URL.downloadsDirectory.path + "/")
+            || isOnReadOnlyVolume(Bundle.main.bundleURL)
+    }
+
+    private static func isOnReadOnlyVolume(_ url: URL) -> Bool {
+        (try? url.resourceValues(forKeys: [.volumeIsReadOnlyKey]))?.volumeIsReadOnly == true
+    }
+
+    // Bundle.main points at the temporary copy, and only this undocumented call says where the real download is.
+    private static var original: URL? {
+        let bundle = Bundle.main.bundleURL
+        guard bundle.path.contains("/AppTranslocation/") else { return bundle }
+        typealias Lookup = @convention(c) (CFURL, UnsafeMutablePointer<Unmanaged<CFError>?>?) -> Unmanaged<CFURL>?
+        guard let security = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY),
+              let symbol = dlsym(security, "SecTranslocateCreateOriginalPathForURL") else { return nil }
+        return unsafeBitCast(symbol, to: Lookup.self)(bundle as CFURL, nil)?.takeRetainedValue() as URL?
+    }
+
+    static func trashOriginal(movedTo app: URL) throws {
+        guard let original, Bundle(url: original)?.bundleIdentifier == Bundle.main.bundleIdentifier else {
+            throw Failure("The downloaded copy couldn't be found.")
+        }
+        guard original.resolvingSymlinksInPath().path != app.resolvingSymlinksInPath().path,
+              !isOnReadOnlyVolume(original) else { return }
+        try FileManager.default.trashItem(at: original, resultingItemURL: nil)
     }
 
     static func moveToApplications() throws -> URL {
@@ -385,7 +409,7 @@ final class Drawer {
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let drawer = Drawer()
-    private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private var timer: Timer?
     private var paused = false
     private var welcoming = false
@@ -408,7 +432,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if Welcome.isNeeded {
             Welcome.markShown()
             DispatchQueue.main.async {
-                if Installation.isInDownloads { self.offerMove() }
+                if Installation.needsMove { self.offerMove() }
                 self.welcome()
             }
         }
@@ -422,7 +446,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     static func welcomeAlert() -> NSAlert {
         let alert = NSAlert()
         alert.messageText = "Glance is running"
-        alert.informativeText = "Look for the eye icon in the menu bar at the top right of your screen. "
+        alert.informativeText = "Look for the two closed eyes in the menu bar at the top right of your screen. "
             + "Every \(Int((interval / 60).rounded(.up))) minutes, a pair of eyes will slide out at the top as a reminder to look away."
         alert.addButton(withTitle: "Show Me")
         alert.addButton(withTitle: "Got It")
@@ -479,10 +503,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return item
     }
 
+    static func closedEyes() -> NSImage {
+        let image = NSImage(size: NSSize(width: 21, height: 16), flipped: true) { _ in
+            let eyes = NSBezierPath()
+            for x in [1.5, 12.0] {
+                eyes.move(to: NSPoint(x: x, y: 6))
+                eyes.curve(to: NSPoint(x: x + 7.5, y: 6), controlPoint1: NSPoint(x: x + 1.65, y: 10.4), controlPoint2: NSPoint(x: x + 5.85, y: 10.4))
+            }
+            eyes.lineWidth = 1.7
+            eyes.lineCapStyle = .round
+            eyes.stroke()
+            return true
+        }
+        image.isTemplate = true
+        image.accessibilityDescription = "Glance"
+        return image
+    }
+
     private func updateIcon() {
-        statusItem.button?.image = NSImage(
-            systemSymbolName: paused ? "eye.slash" : "eye", accessibilityDescription: "Glance"
-        )
+        statusItem.button?.image = Self.closedEyes()
+        statusItem.button?.appearsDisabled = paused
     }
 
     @objc private func away() {
@@ -533,7 +573,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     buttons: ["Update", "Later"]
                 )
                 guard choice == .alertFirstButtonReturn else { return }
-                if Installation.isInDownloads {
+                if Installation.needsMove {
                     offerMove()
                     return
                 }
@@ -552,12 +592,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func offerMove() {
         let choice = showAlert(
             "Move Glance to Applications?",
-            "Glance can only update itself from there. It will reopen by itself, and you can then delete the copy in Downloads.",
+            "Glance can only update itself from there. It will reopen by itself, and any copy left in Downloads will go to the Trash.",
             buttons: ["Move to Applications", "Not Now"]
         )
         guard choice == .alertFirstButtonReturn else { return }
         do {
-            try Installation.relaunch(try Installation.moveToApplications())
+            let app = try Installation.moveToApplications()
+            do {
+                try Installation.trashOriginal(movedTo: app)
+            } catch {
+                showAlert("Glance is in Applications", "The downloaded copy couldn't be put in the Trash, so you can delete it yourself.")
+            }
+            try Installation.relaunch(app)
         } catch {
             showAlert("Couldn't move Glance", error.localizedDescription)
         }

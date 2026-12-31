@@ -9,5 +9,6 @@
 	<key>CFBundlePackageType</key><string>APPL</string>
 	<key>LSMinimumSystemVersion</key><string>14.2</string>
 	<key>LSUIElement</key><true/>
+	<key>NSDownloadsFolderUsageDescription</key><string>Glance puts its downloaded copy in the Trash after moving to Applications.</string>
 </dict>
 </plist>
