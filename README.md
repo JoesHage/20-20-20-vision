@@ -22,8 +22,10 @@ Built pretty quickly with Claude, in between blinks.
 
 ## Install
 
-1. [Download Glance](https://github.com/JoesHage/20-20-20-vision/releases/latest/download/Glance.zip), unzip it and move it to Applications.
-2. Open it. macOS will block it the first time because it isn't notarized by Apple.
+1. [Download Glance](https://github.com/JoesHage/20-20-20-vision/releases/latest/download/Glance.dmg), open it and drag Glance to Applications.
+2. Open Glance from Applications. macOS will block it the first time because it isn't notarized by Apple.
 3. Go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway**.
+
+After that, Glance can update itself: click the closed eyes in the menu bar and choose **Check for Updates…**
 
 Needs macOS 14.2 or later.
