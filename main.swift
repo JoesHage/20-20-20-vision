@@ -1,0 +1,333 @@
+import AppKit
+import CoreAudio
+import CoreMediaIO
+import ServiceManagement
+import SwiftUI
+
+UserDefaults.standard.register(defaults: ["interval": 20 * 60, "duration": 20])
+let interval = max(1, UserDefaults.standard.double(forKey: "interval"))
+let duration = max(1, UserDefaults.standard.double(forKey: "duration"))
+let slideTime = 0.55
+let nudgeTime = 0.35
+
+enum Capture {
+    static var inUse: Bool { micInUse || cameraInUse }
+
+    // Checked per process because a headset's device also reports as running during plain playback.
+    private static var micInUse: Bool {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyProcessObjectList,
+            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain
+        )
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr, size > 0 else { return false }
+        var processes = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &processes) == noErr else { return false }
+
+        address.mSelector = kAudioProcessPropertyIsRunningInput
+        return processes.contains { process in
+            var running: UInt32 = 0
+            var runningSize = UInt32(MemoryLayout<UInt32>.size)
+            return AudioObjectGetPropertyData(process, &address, 0, nil, &runningSize, &running) == noErr && running != 0
+        }
+    }
+
+    private static var cameraInUse: Bool {
+        var address = CMIOObjectPropertyAddress(
+            mSelector: CMIOObjectPropertySelector(kCMIOHardwarePropertyDevices),
+            mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
+            mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain)
+        )
+        let system = CMIOObjectID(kCMIOObjectSystemObject)
+        var size: UInt32 = 0
+        var used: UInt32 = 0
+        guard CMIOObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr, size > 0 else { return false }
+        var cameras = [CMIOObjectID](repeating: 0, count: Int(size) / MemoryLayout<CMIOObjectID>.size)
+        guard CMIOObjectGetPropertyData(system, &address, 0, nil, size, &used, &cameras) == noErr else { return false }
+
+        address.mSelector = CMIOObjectPropertySelector(kCMIODevicePropertyDeviceIsRunningSomewhere)
+        return cameras.contains { camera in
+            var running: UInt32 = 0
+            let runningSize = UInt32(MemoryLayout<UInt32>.size)
+            return CMIOObjectGetPropertyData(camera, &address, 0, nil, runningSize, &used, &running) == noErr && running != 0
+        }
+    }
+}
+
+enum Chime {
+    static let start = NSSound(data: wav([523.25, 392.0]))
+    static let end = NSSound(data: wav([392.0, 523.25]))
+
+    static func play(_ sound: NSSound?) {
+        guard UserDefaults.standard.bool(forKey: "sound") else { return }
+        sound?.stop()
+        sound?.play()
+    }
+
+    static func wav(_ notes: [Double]) -> Data {
+        let rate = 44100.0, spacing = 0.16, length = 0.9, level = 0.06
+        let total = spacing * Double(notes.count - 1) + length
+        let samples = (0..<Int(total * rate)).map { i -> Int16 in
+            let value = notes.enumerated().reduce(0.0) { sum, note in
+                let t = Double(i) / rate - Double(note.offset) * spacing
+                guard t >= 0, t < length else { return sum }
+                let envelope = min(t / 0.02, 1) * exp(-t * 6) * min((length - t) / 0.05, 1)
+                let phase = 2 * Double.pi * note.element * t
+                return sum + envelope * (sin(phase) + 0.15 * exp(-t * 12) * sin(2 * phase))
+            }
+            return Int16(max(-1, min(1, value * level)) * 32767)
+        }
+
+        var data = Data()
+        func append<T: FixedWidthInteger>(_ value: T) {
+            withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) }
+        }
+        let byteCount = UInt32(samples.count * 2)
+        data.append(contentsOf: "RIFF".utf8); append(36 + byteCount)
+        data.append(contentsOf: "WAVEfmt ".utf8); append(UInt32(16))
+        append(UInt16(1)); append(UInt16(1))
+        append(UInt32(rate)); append(UInt32(rate) * 2)
+        append(UInt16(2)); append(UInt16(16))
+        data.append(contentsOf: "data".utf8); append(byteCount)
+        samples.forEach { append($0) }
+        return data
+    }
+}
+
+struct DrawerShape: Shape {
+    let roundsRight: Bool
+    let flare: CGFloat = 6
+    let radius: CGFloat = 10
+
+    func path(in r: CGRect) -> Path {
+        var p = Path()
+        p.move(to: CGPoint(x: 0, y: 0))
+        p.addQuadCurve(to: CGPoint(x: flare, y: flare), control: CGPoint(x: flare, y: 0))
+        p.addArc(tangent1End: CGPoint(x: flare, y: r.maxY), tangent2End: CGPoint(x: r.maxX, y: r.maxY), radius: radius)
+        if roundsRight {
+            let edge = r.maxX - flare
+            p.addArc(tangent1End: CGPoint(x: edge, y: r.maxY), tangent2End: CGPoint(x: edge, y: 0), radius: radius)
+            p.addLine(to: CGPoint(x: edge, y: flare))
+            p.addQuadCurve(to: CGPoint(x: r.maxX, y: 0), control: CGPoint(x: edge, y: 0))
+        } else {
+            p.addLine(to: CGPoint(x: r.maxX, y: r.maxY))
+            p.addLine(to: CGPoint(x: r.maxX, y: 0))
+        }
+        p.closeSubpath()
+        return p
+    }
+}
+
+final class DrawerState: ObservableObject {
+    @Published var open = false
+    @Published var nudged = false
+    @Published var remaining = 1.0
+}
+
+struct DrawerView: View {
+    @ObservedObject var state: DrawerState
+    let hasNotch: Bool
+    let overlap: CGFloat
+    let nudge: CGFloat
+    let size: CGSize
+    let dismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 9) {
+            Text("👀").font(.system(size: 17)).scaleEffect(state.nudged ? 1.2 : 1)
+            Circle()
+                .trim(from: 0, to: state.remaining)
+                .stroke(.white.opacity(0.55), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+                .frame(width: 12, height: 12)
+        }
+        .padding(.leading, 6)
+        .padding(.trailing, hasNotch ? overlap + nudge : 6)
+        .frame(width: size.width, height: size.height)
+        .background(DrawerShape(roundsRight: !hasNotch).fill(.black))
+        .contentShape(Rectangle())
+        .onTapGesture(perform: dismiss)
+        .offset(
+            x: hasNotch ? (state.open ? (state.nudged ? 0 : nudge) : size.width) : 0,
+            y: !hasNotch && !state.open ? -size.height : 0
+        )
+        .ignoresSafeArea()
+    }
+}
+
+final class Drawer {
+    private var panel: NSPanel?
+    private var state = DrawerState()
+    private var closeTimer: Timer?
+
+    func show() {
+        closeTimer?.invalidate()
+        panel?.orderOut(nil)
+        panel = nil
+
+        guard let screen = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) ?? NSScreen.main else { return }
+        let notchLeft = screen.auxiliaryTopLeftArea?.maxX
+        let height = notchLeft == nil ? 32 : screen.safeAreaInsets.top
+        // Reaches under the notch so its rounded bottom corner leaves no gap at the seam.
+        let overlap: CGFloat = notchLeft == nil ? 0 : 14
+        let nudge: CGFloat = notchLeft == nil ? 0 : 10
+        let size = CGSize(width: 78 + overlap + nudge, height: height)
+        let x = notchLeft.map { $0 + overlap - size.width } ?? screen.frame.midX - size.width / 2
+
+        let state = DrawerState()
+        let panel = NSPanel(
+            contentRect: NSRect(origin: CGPoint(x: x, y: screen.frame.maxY - height), size: size),
+            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false
+        )
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue + 3)
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.hasShadow = false
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.animationBehavior = .none
+        let host = NSHostingView(rootView: DrawerView(
+            state: state, hasNotch: notchLeft != nil, overlap: overlap, nudge: nudge, size: size,
+            dismiss: { [weak self] in self?.close() }
+        ))
+        host.safeAreaRegions = []
+        panel.contentView = host
+        panel.orderFrontRegardless()
+        self.panel = panel
+        self.state = state
+
+        // Deferred so SwiftUI renders the closed position first and has something to animate from.
+        DispatchQueue.main.async {
+            withAnimation(.spring(duration: slideTime, bounce: 0)) { state.open = true }
+            withAnimation(.linear(duration: duration).delay(slideTime)) { state.remaining = 0 }
+        }
+        for step in 0..<4 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + slideTime + Double(step) * nudgeTime) {
+                withAnimation(.easeInOut(duration: nudgeTime)) { state.nudged = step.isMultiple(of: 2) }
+            }
+        }
+        Chime.play(Chime.start)
+        closeTimer = .scheduledTimer(withTimeInterval: duration + slideTime, repeats: false) { [weak self] _ in
+            Chime.play(Chime.end)
+            self?.close()
+        }
+    }
+
+    func close() {
+        closeTimer?.invalidate()
+        guard let closing = panel else { return }
+        withAnimation(.easeInOut(duration: slideTime)) { state.open = false }
+        DispatchQueue.main.asyncAfter(deadline: .now() + slideTime + 0.1) { [weak self] in
+            closing.orderOut(nil)
+            if self?.panel === closing { self?.panel = nil }
+        }
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private let drawer = Drawer()
+    private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private var timer: Timer?
+    private var paused = false
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let menu = NSMenu()
+        menu.delegate = self
+        statusItem.menu = menu
+        updateIcon()
+
+        let workspace = NSWorkspace.shared.notificationCenter
+        let distributed = DistributedNotificationCenter.default()
+        workspace.addObserver(self, selector: #selector(away), name: NSWorkspace.screensDidSleepNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(restart), name: NSWorkspace.screensDidWakeNotification, object: nil)
+        distributed.addObserver(self, selector: #selector(away), name: .init("com.apple.screenIsLocked"), object: nil)
+        distributed.addObserver(self, selector: #selector(restart), name: .init("com.apple.screenIsUnlocked"), object: nil)
+        restart()
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let minutes = Int(((timer?.fireDate.timeIntervalSinceNow ?? 0) / 60).rounded(.up))
+        menu.addItem(withTitle: paused ? "Paused" : "Next break in \(minutes) min", action: nil, keyEquivalent: "")
+        menu.addItem(.separator())
+        add("Take a Break Now", #selector(breakNow), to: menu)
+        add(paused ? "Resume" : "Pause", #selector(togglePause), to: menu)
+        add("Soft Sound", #selector(toggleSound), to: menu).state =
+            UserDefaults.standard.bool(forKey: "sound") ? .on : .off
+        add("Launch at Login", #selector(toggleLogin), to: menu).state =
+            SMAppService.mainApp.status == .enabled ? .on : .off
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Quit Glance", action: #selector(NSApplication.terminate), keyEquivalent: "q")
+    }
+
+    @discardableResult
+    private func add(_ title: String, _ action: Selector, to menu: NSMenu) -> NSMenuItem {
+        let item = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
+        item.target = self
+        return item
+    }
+
+    private func updateIcon() {
+        statusItem.button?.image = NSImage(
+            systemSymbolName: paused ? "eye.slash" : "eye", accessibilityDescription: "Glance"
+        )
+    }
+
+    @objc private func away() {
+        timer?.invalidate()
+        timer = nil
+        drawer.close()
+    }
+
+    @objc private func restart() {
+        timer?.invalidate()
+        timer = nil
+        guard !paused else { return }
+        timer = .scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in self?.scheduledBreak() }
+    }
+
+    private func scheduledBreak() {
+        if Capture.inUse {
+            restart()
+        } else {
+            breakNow()
+        }
+    }
+
+    @objc private func breakNow() {
+        drawer.show()
+        restart()
+    }
+
+    @objc private func togglePause() {
+        paused.toggle()
+        paused ? away() : restart()
+        updateIcon()
+    }
+
+    @objc private func toggleSound() {
+        UserDefaults.standard.set(!UserDefaults.standard.bool(forKey: "sound"), forKey: "sound")
+        Chime.play(Chime.start)
+    }
+
+    @objc private func toggleLogin() {
+        do {
+            if SMAppService.mainApp.status == .enabled {
+                try SMAppService.mainApp.unregister()
+            } else {
+                try SMAppService.mainApp.register()
+            }
+        } catch {
+            NSApp.activate(ignoringOtherApps: true)
+            NSAlert(error: error).runModal()
+        }
+    }
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.setActivationPolicy(.accessory)
+app.run()
