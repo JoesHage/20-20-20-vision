@@ -71,6 +71,78 @@ enum Welcome {
     }
 }
 
+struct Failure: LocalizedError {
+    let errorDescription: String?
+    init(_ message: String) { errorDescription = message }
+}
+
+enum Installation {
+    static var isInDownloads: Bool {
+        let path = Bundle.main.bundlePath
+        // macOS runs a downloaded app from a temporary read-only copy until it has been moved out of Downloads.
+        return path.contains("/AppTranslocation/") || path.hasPrefix(URL.downloadsDirectory.path + "/")
+    }
+
+    static func moveToApplications() throws -> URL {
+        let files = FileManager.default
+        var folder = URL(fileURLWithPath: "/Applications")
+        if !files.isWritableFile(atPath: folder.path) {
+            folder = URL.homeDirectory.appending(path: "Applications")
+            try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        let app = folder.appending(path: "Glance.app")
+        if files.fileExists(atPath: app.path), Bundle(url: app)?.bundleIdentifier != Bundle.main.bundleIdentifier {
+            throw Failure("There's already a different app called Glance in Applications.")
+        }
+
+        let staging = try files.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: folder, create: true)
+        defer { try? files.removeItem(at: staging) }
+        let copy = staging.appending(path: "Glance.app")
+        try files.copyItem(at: Bundle.main.bundleURL, to: copy)
+        // Already approved to get this far; keeping the flag would have macOS ask again.
+        try run("/usr/bin/xattr", "-dr", "com.apple.quarantine", copy.path)
+        for other in NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
+        where other != .current {
+            other.terminate()
+        }
+        try replace(app, with: copy, staging: staging)
+        return app
+    }
+
+    static func replace(_ app: URL, with new: URL, staging: URL) throws {
+        let files = FileManager.default
+        let old = staging.appending(path: "Old.app")
+        let exists = files.fileExists(atPath: app.path)
+        if exists { try files.moveItem(at: app, to: old) }
+        do {
+            try files.moveItem(at: new, to: app)
+        } catch {
+            if exists { try files.moveItem(at: old, to: app) }
+            throw error
+        }
+    }
+
+    static func relaunch(_ app: URL) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = [
+            "-c", "while kill -0 \"$0\" 2>/dev/null; do sleep 0.2; done; exec /usr/bin/open \"$1\"",
+            String(ProcessInfo.processInfo.processIdentifier), app.path,
+        ]
+        try process.run()
+        exit(0)
+    }
+
+    static func run(_ tool: String, _ arguments: String...) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: tool)
+        process.arguments = arguments
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { throw Failure("The copy of Glance was damaged. Please download it again.") }
+    }
+}
+
 enum Updates {
     static let releases = URL(string: "https://github.com/JoesHage/20-20-20-vision/releases")!
     static let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
@@ -89,16 +161,10 @@ enum Updates {
         return String(tag.dropFirst())
     }
 
-    struct Failure: LocalizedError {
-        let errorDescription: String?
-        init(_ message: String) { errorDescription = message }
-    }
-
     static func install(_ version: String) async throws {
         let files = FileManager.default
         let app = Bundle.main.bundleURL
-        // macOS runs a downloaded app from a temporary read-only copy until it has been moved out of Downloads.
-        guard !app.path.contains("/AppTranslocation/"), files.isWritableFile(atPath: app.deletingLastPathComponent().path) else {
+        guard files.isWritableFile(atPath: app.deletingLastPathComponent().path) else {
             throw Failure("Glance can't replace itself where it is now. Move it to your Applications folder, reopen it and try again.")
         }
 
@@ -109,43 +175,16 @@ enum Updates {
         let folder = try files.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: app, create: true)
         defer { try? files.removeItem(at: folder) }
         let new = folder.appending(path: "Glance.app")
-        let old = folder.appending(path: "Old.app")
-        try run("/usr/bin/ditto", "-x", "-k", zip.path, folder.path)
-        try run("/usr/bin/codesign", "--verify", "--strict", new.path)
+        try Installation.run("/usr/bin/ditto", "-x", "-k", zip.path, folder.path)
+        try Installation.run("/usr/bin/codesign", "--verify", "--strict", new.path)
         let info = NSDictionary(contentsOf: new.appending(path: "Contents/Info.plist"))
         guard info?["CFBundleIdentifier"] as? String == Bundle.main.bundleIdentifier,
               info?["CFBundleShortVersionString"] as? String == version else {
             throw Failure("The download wasn't the expected version of Glance.")
         }
 
-        try files.moveItem(at: app, to: old)
-        do {
-            try files.moveItem(at: new, to: app)
-        } catch {
-            try files.moveItem(at: old, to: app)
-            throw error
-        }
+        try Installation.replace(app, with: new, staging: folder)
         Welcome.markShown()
-    }
-
-    static func relaunch() throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = [
-            "-c", "while kill -0 \"$0\" 2>/dev/null; do sleep 0.2; done; exec /usr/bin/open \"$1\"",
-            String(ProcessInfo.processInfo.processIdentifier), Bundle.main.bundlePath,
-        ]
-        try process.run()
-        exit(0)
-    }
-
-    private static func run(_ tool: String, _ arguments: String...) throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: tool)
-        process.arguments = arguments
-        try process.run()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else { throw Failure("The download was damaged. Please try again.") }
     }
 }
 
@@ -368,7 +407,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         if Welcome.isNeeded {
             Welcome.markShown()
-            DispatchQueue.main.async { self.welcome() }
+            DispatchQueue.main.async {
+                if Installation.isInDownloads { self.offerMove() }
+                self.welcome()
+            }
         }
     }
 
@@ -491,15 +533,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     buttons: ["Update", "Later"]
                 )
                 guard choice == .alertFirstButtonReturn else { return }
+                if Installation.isInDownloads {
+                    offerMove()
+                    return
+                }
                 updateStatus = "Updating…"
                 try await Updates.install(latest)
-                try Updates.relaunch()
+                try Installation.relaunch(Bundle.main.bundleURL)
             } catch {
                 let choice = showAlert("Couldn't update Glance", error.localizedDescription, buttons: ["OK", "Open Download Page"])
                 if choice == .alertSecondButtonReturn {
                     NSWorkspace.shared.open(Updates.releases.appending(path: "latest"))
                 }
             }
+        }
+    }
+
+    private func offerMove() {
+        let choice = showAlert(
+            "Move Glance to Applications?",
+            "Glance can only update itself from there. It will reopen by itself, and you can then delete the copy in Downloads.",
+            buttons: ["Move to Applications", "Not Now"]
+        )
+        guard choice == .alertFirstButtonReturn else { return }
+        do {
+            try Installation.relaunch(try Installation.moveToApplications())
+        } catch {
+            showAlert("Couldn't move Glance", error.localizedDescription)
         }
     }
 
