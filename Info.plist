@@ -7,8 +7,6 @@
 	<key>CFBundleIdentifier</key><string>local.glance</string>
 	<key>CFBundleName</key><string>Glance</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
-	<key>CFBundleShortVersionString</key><string>1.0.1</string>
-	<key>CFBundleVersion</key><string>2</string>
 	<key>LSMinimumSystemVersion</key><string>14.2</string>
 	<key>LSUIElement</key><true/>
 </dict>
