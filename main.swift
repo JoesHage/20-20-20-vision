@@ -255,6 +255,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private var timer: Timer?
     private var paused = false
+    private var welcoming = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let menu = NSMenu()
@@ -269,6 +270,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         distributed.addObserver(self, selector: #selector(away), name: .init("com.apple.screenIsLocked"), object: nil)
         distributed.addObserver(self, selector: #selector(restart), name: .init("com.apple.screenIsUnlocked"), object: nil)
         restart()
+
+        if !UserDefaults.standard.bool(forKey: "welcomed") {
+            UserDefaults.standard.set(true, forKey: "welcomed")
+            DispatchQueue.main.async { self.welcome() }
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        DispatchQueue.main.async { self.welcome() }
+        return false
+    }
+
+    static func welcomeAlert() -> NSAlert {
+        let alert = NSAlert()
+        alert.messageText = "Glance is running"
+        alert.informativeText = "Look for the eye icon in the menu bar at the top right of your screen. "
+            + "Every \(Int((interval / 60).rounded(.up))) minutes, a pair of eyes will slide out at the top as a reminder to look away."
+        alert.addButton(withTitle: "Show Me")
+        alert.addButton(withTitle: "Got It")
+        alert.showsSuppressionButton = true
+        alert.suppressionButton?.title = "Open Glance when I log in"
+        alert.suppressionButton?.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        return alert
+    }
+
+    private func welcome() {
+        guard !welcoming else { return }
+        welcoming = true
+        defer { welcoming = false }
+
+        let alert = Self.welcomeAlert()
+        NSApp.activate(ignoringOtherApps: true)
+        let response = alert.runModal()
+        let openAtLogin = alert.suppressionButton?.state == .on
+        if openAtLogin != (SMAppService.mainApp.status == .enabled) {
+            toggleLogin()
+        }
+        if response == .alertFirstButtonReturn {
+            breakNow()
+        }
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
