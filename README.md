@@ -1,4 +1,6 @@
 <img src="logo/logo.png" width="128" alt="Glance logo: two softly closed eyes">
+<img src="logo/notch.png" width="128" alt="Glance on a MacBook Pro or Air: eyes slide out to the left of the notch">
+<img src="logo/neo.png" width="128" alt="Glance on a MacBook Neo: eyes drop down from the middle of the menu bar">
 
 # 20-20-20 vision 
 
