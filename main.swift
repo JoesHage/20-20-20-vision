@@ -55,6 +55,22 @@ enum Capture {
     }
 }
 
+enum Welcome {
+    // Settings outlive a deleted app, so remember which copy was welcomed: a fresh download has a new file number.
+    private static var installedCopy: Int? {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: Bundle.main.bundlePath)
+        return attributes?[.systemFileNumber] as? Int
+    }
+
+    static var isNeeded: Bool {
+        installedCopy != UserDefaults.standard.object(forKey: "welcomedCopy") as? Int
+    }
+
+    static func markShown() {
+        UserDefaults.standard.set(installedCopy, forKey: "welcomedCopy")
+    }
+}
+
 enum Updates {
     static let releases = URL(string: "https://github.com/JoesHage/20-20-20-vision/releases")!
     static let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
@@ -109,6 +125,7 @@ enum Updates {
             try files.moveItem(at: old, to: app)
             throw error
         }
+        Welcome.markShown()
     }
 
     static func relaunch() throws {
@@ -349,8 +366,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         distributed.addObserver(self, selector: #selector(restart), name: .init("com.apple.screenIsUnlocked"), object: nil)
         restart()
 
-        if !UserDefaults.standard.bool(forKey: "welcomed") {
-            UserDefaults.standard.set(true, forKey: "welcomed")
+        if Welcome.isNeeded {
+            Welcome.markShown()
             DispatchQueue.main.async { self.welcome() }
         }
     }
