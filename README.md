@@ -12,6 +12,8 @@ Every 20 minutes, a little pair of eyes slides out from the notch. That's your c
 
 **What if I'm on a call?** It stays hidden while your mic or camera is on.
 
+**What if my Mac doesn't have a notch?** On ones like the MacBook Neo, the eyes drop down from the middle of the menu bar instead.
+
 Built pretty quickly with Claude, in between blinks.
 
 ## Install

@@ -95,6 +95,34 @@ enum Chime {
     }
 }
 
+struct DrawerLayout {
+    let hasNotch: Bool
+    let frame: CGRect
+    let overlap: CGFloat
+    let nudge: CGFloat
+
+    init(screen: CGRect, menuBar: CGFloat, notchLeft: CGFloat?) {
+        hasNotch = notchLeft != nil
+        // Reaches under the notch so its rounded bottom corner leaves no gap at the seam.
+        overlap = hasNotch ? 14 : 0
+        nudge = hasNotch ? 10 : 0
+        let width = 78 + overlap + nudge
+        let right = notchLeft ?? screen.midX + width / 2
+        frame = CGRect(x: right + overlap - width, y: screen.maxY - menuBar, width: width, height: menuBar)
+    }
+
+    init(_ screen: NSScreen) {
+        let inset = screen.safeAreaInsets.top
+        // visibleFrame leaves 1 pt of clearance below the menu bar, and all of it is gone when the bar auto-hides.
+        let measured = screen.frame.maxY - screen.visibleFrame.maxY - 1
+        self.init(
+            screen: screen.frame,
+            menuBar: inset > 0 ? inset : (measured >= 20 ? measured : 24),
+            notchLeft: inset > 0 ? screen.auxiliaryTopLeftArea?.maxX : nil
+        )
+    }
+}
+
 struct DrawerShape: Shape {
     let roundsRight: Bool
     let flare: CGFloat = 6
@@ -127,32 +155,35 @@ final class DrawerState: ObservableObject {
 
 struct DrawerView: View {
     @ObservedObject var state: DrawerState
-    let hasNotch: Bool
-    let overlap: CGFloat
-    let nudge: CGFloat
-    let size: CGSize
+    let layout: DrawerLayout
     let dismiss: () -> Void
 
+    private var size: CGSize { layout.frame.size }
+
     var body: some View {
+        content
+            .padding(.leading, layout.hasNotch ? 6 : 0)
+            .padding(.trailing, layout.overlap + layout.nudge)
+            .frame(width: size.width, height: size.height)
+            .background(DrawerShape(roundsRight: !layout.hasNotch).fill(.black))
+            .contentShape(Rectangle())
+            .onTapGesture(perform: dismiss)
+            .offset(
+                x: layout.hasNotch ? (state.open ? (state.nudged ? 0 : layout.nudge) : size.width) : 0,
+                y: !layout.hasNotch && !state.open ? -size.height : 0
+            )
+            .ignoresSafeArea()
+    }
+
+    private var content: some View {
         HStack(spacing: 9) {
-            Text("👀").font(.system(size: 17)).scaleEffect(state.nudged ? 1.2 : 1)
+            Text("👀").font(.system(size: min(17, size.height * 0.6))).scaleEffect(state.nudged ? 1.2 : 1)
             Circle()
                 .trim(from: 0, to: state.remaining)
                 .stroke(.white.opacity(0.55), style: StrokeStyle(lineWidth: 2, lineCap: .round))
                 .rotationEffect(.degrees(-90))
                 .frame(width: 12, height: 12)
         }
-        .padding(.leading, 6)
-        .padding(.trailing, hasNotch ? overlap + nudge : 6)
-        .frame(width: size.width, height: size.height)
-        .background(DrawerShape(roundsRight: !hasNotch).fill(.black))
-        .contentShape(Rectangle())
-        .onTapGesture(perform: dismiss)
-        .offset(
-            x: hasNotch ? (state.open ? (state.nudged ? 0 : nudge) : size.width) : 0,
-            y: !hasNotch && !state.open ? -size.height : 0
-        )
-        .ignoresSafeArea()
     }
 }
 
@@ -167,17 +198,10 @@ final class Drawer {
         panel = nil
 
         guard let screen = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) ?? NSScreen.main else { return }
-        let notchLeft = screen.auxiliaryTopLeftArea?.maxX
-        let height = notchLeft == nil ? 32 : screen.safeAreaInsets.top
-        // Reaches under the notch so its rounded bottom corner leaves no gap at the seam.
-        let overlap: CGFloat = notchLeft == nil ? 0 : 14
-        let nudge: CGFloat = notchLeft == nil ? 0 : 10
-        let size = CGSize(width: 78 + overlap + nudge, height: height)
-        let x = notchLeft.map { $0 + overlap - size.width } ?? screen.frame.midX - size.width / 2
-
+        let layout = DrawerLayout(screen)
         let state = DrawerState()
         let panel = NSPanel(
-            contentRect: NSRect(origin: CGPoint(x: x, y: screen.frame.maxY - height), size: size),
+            contentRect: layout.frame,
             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false
         )
         panel.level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue + 3)
@@ -189,7 +213,7 @@ final class Drawer {
         panel.isReleasedWhenClosed = false
         panel.animationBehavior = .none
         let host = NSHostingView(rootView: DrawerView(
-            state: state, hasNotch: notchLeft != nil, overlap: overlap, nudge: nudge, size: size,
+            state: state, layout: layout,
             dismiss: { [weak self] in self?.close() }
         ))
         host.safeAreaRegions = []
