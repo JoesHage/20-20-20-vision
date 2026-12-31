@@ -69,8 +69,66 @@ enum Updates {
         // GitHub redirects this page to the newest release, so the final URL ends in its tag.
         let (_, response) = try await URLSession.shared.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200,
-              let tag = response.url?.lastPathComponent, tag.hasPrefix("v") else { throw URLError(.badServerResponse) }
+              let tag = response.url?.lastPathComponent, tag.hasPrefix("v") else { throw Failure("GitHub didn't respond as expected. Please try again later.") }
         return String(tag.dropFirst())
+    }
+
+    struct Failure: LocalizedError {
+        let errorDescription: String?
+        init(_ message: String) { errorDescription = message }
+    }
+
+    static func install(_ version: String) async throws {
+        let files = FileManager.default
+        let app = Bundle.main.bundleURL
+        // macOS runs a downloaded app from a temporary read-only copy until it has been moved out of Downloads.
+        guard !app.path.contains("/AppTranslocation/"), files.isWritableFile(atPath: app.deletingLastPathComponent().path) else {
+            throw Failure("Glance can't replace itself where it is now. Move it to your Applications folder, reopen it and try again.")
+        }
+
+        let (zip, response) = try await URLSession.shared.download(from: releases.appending(path: "download/v\(version)/Glance.zip"))
+        defer { try? files.removeItem(at: zip) }
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw Failure("GitHub didn't respond as expected. Please try again later.") }
+
+        let folder = try files.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: app, create: true)
+        defer { try? files.removeItem(at: folder) }
+        let new = folder.appending(path: "Glance.app")
+        let old = folder.appending(path: "Old.app")
+        try run("/usr/bin/ditto", "-x", "-k", zip.path, folder.path)
+        try run("/usr/bin/codesign", "--verify", "--strict", new.path)
+        let info = NSDictionary(contentsOf: new.appending(path: "Contents/Info.plist"))
+        guard info?["CFBundleIdentifier"] as? String == Bundle.main.bundleIdentifier,
+              info?["CFBundleShortVersionString"] as? String == version else {
+            throw Failure("The download wasn't the expected version of Glance.")
+        }
+
+        try files.moveItem(at: app, to: old)
+        do {
+            try files.moveItem(at: new, to: app)
+        } catch {
+            try files.moveItem(at: old, to: app)
+            throw error
+        }
+    }
+
+    static func relaunch() throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = [
+            "-c", "while kill -0 \"$0\" 2>/dev/null; do sleep 0.2; done; exec /usr/bin/open \"$1\"",
+            String(ProcessInfo.processInfo.processIdentifier), Bundle.main.bundlePath,
+        ]
+        try process.run()
+        exit(0)
+    }
+
+    private static func run(_ tool: String, _ arguments: String...) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: tool)
+        process.arguments = arguments
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { throw Failure("The download was damaged. Please try again.") }
     }
 }
 
@@ -275,7 +333,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var timer: Timer?
     private var paused = false
     private var welcoming = false
-    private var checkingForUpdates = false
+    private var updateStatus: String?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let menu = NSMenu()
@@ -346,8 +404,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             SMAppService.mainApp.status == .enabled ? .on : .off
         menu.addItem(.separator())
         let updates = add("Check for Updates…", "arrow.down.circle", #selector(checkForUpdates), to: menu)
-        if checkingForUpdates {
-            updates.title = "Checking for Updates…"
+        if let updateStatus {
+            updates.title = updateStatus
             updates.action = nil
         }
         menu.addItem(withTitle: "Quit Glance", action: #selector(NSApplication.terminate), keyEquivalent: "q")
@@ -401,32 +459,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func checkForUpdates() {
-        checkingForUpdates = true
+        updateStatus = "Checking for Updates…"
         Task { @MainActor in
-            let alert = NSAlert()
-            var updateAvailable = false
+            defer { updateStatus = nil }
             do {
                 let latest = try await Updates.latestVersion()
-                updateAvailable = Updates.isNewer(latest, than: Updates.current)
-                if updateAvailable {
-                    alert.messageText = "Glance \(latest) is available"
-                    alert.informativeText = "You have \(Updates.current). Download the new version, quit Glance, then replace the old app with it."
-                    alert.addButton(withTitle: "Download")
-                    alert.addButton(withTitle: "Later")
-                } else {
-                    alert.messageText = "Glance is up to date"
-                    alert.informativeText = "You have the latest version, \(Updates.current)."
+                guard Updates.isNewer(latest, than: Updates.current) else {
+                    showAlert("Glance is up to date", "You have the latest version, \(Updates.current).")
+                    return
                 }
+                let choice = showAlert(
+                    "Glance \(latest) is available",
+                    "You have \(Updates.current). Glance will download the update and reopen by itself.",
+                    buttons: ["Update", "Later"]
+                )
+                guard choice == .alertFirstButtonReturn else { return }
+                updateStatus = "Updating…"
+                try await Updates.install(latest)
+                try Updates.relaunch()
             } catch {
-                alert.messageText = "Couldn't check for updates"
-                alert.informativeText = error.localizedDescription
-            }
-            checkingForUpdates = false
-            NSApp.activate(ignoringOtherApps: true)
-            if alert.runModal() == .alertFirstButtonReturn, updateAvailable {
-                NSWorkspace.shared.open(Updates.releases.appending(path: "latest/download/Glance.zip"))
+                let choice = showAlert("Couldn't update Glance", error.localizedDescription, buttons: ["OK", "Open Download Page"])
+                if choice == .alertSecondButtonReturn {
+                    NSWorkspace.shared.open(Updates.releases.appending(path: "latest"))
+                }
             }
         }
+    }
+
+    @discardableResult
+    private func showAlert(_ title: String, _ text: String, buttons: [String] = ["OK"]) -> NSApplication.ModalResponse {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = text
+        buttons.forEach { alert.addButton(withTitle: $0) }
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal()
     }
 
     @objc private func toggleSound() {
