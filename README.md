@@ -10,6 +10,10 @@ A tiny Mac app that reminds you to look away from your screen once in a while.
 
 Every 20 minutes, a little pair of eyes slides out from the notch. That's your cue to look at something about 20 feet away for 20 seconds. Then it tucks itself back in and you get on with your day.
 
+<p align="center">
+  <img src="logo/demo.gif" width="560" alt="Every 20 minutes a pair of eyes slides out of the notch, a ring counts down 20 seconds, then it slides back in">
+</p>
+
 **Does it work?** There's no real proof it does anything long term. But if you code all day, your eyes probably get dry, and looking away now and then can apparently help with that. So does blinking, so don't forget to do that too.
 
 **What if I miss it?** Turn on the soft sound from the menu bar.
