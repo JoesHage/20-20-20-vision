@@ -10,7 +10,7 @@ Every 20 minutes, a little pair of eyes slides out from the notch. That's your c
 
 **What if I'm on a call?** It stays hidden while your mic or camera is on.
 
-Built pretty quickly with Claude.
+Built pretty quickly with Claude, in between blinks.
 
 ## Install
 
