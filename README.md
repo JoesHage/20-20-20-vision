@@ -11,3 +11,11 @@ Every 20 minutes, a little pair of eyes slides out from the notch. That's your c
 **What if I'm on a call?** It stays hidden while your mic or camera is on.
 
 Built pretty quickly with Claude.
+
+## Install
+
+1. [Download Glance](https://github.com/JoesHage/20-20-20-vision/releases/latest/download/Glance.zip), unzip it and move it to Applications.
+2. Open it. macOS will block it the first time because it isn't notarized by Apple.
+3. Go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway**.
+
+Needs macOS 14.2 or later.
