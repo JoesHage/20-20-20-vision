@@ -1,3 +1,5 @@
+<img src="logo/logo.png" width="128" alt="Glance logo: two softly closed eyes">
+
 # 20-20-20 vision 👀
 
 A tiny Mac app that reminds you to look away from your screen once in a while.

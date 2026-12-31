@@ -3,8 +3,9 @@ set -e
 cd "$(dirname "$0")"
 APP=build/Glance.app
 rm -rf "$APP" build/Glance.zip
-mkdir -p "$APP/Contents/MacOS"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp Info.plist "$APP/Contents/"
+cp AppIcon.icns "$APP/Contents/Resources/"
 swiftc -O -target arm64-apple-macos14.2 main.swift -o build/Glance-arm64 & arm=$!
 swiftc -O -target x86_64-apple-macos14.2 main.swift -o build/Glance-x86_64 & intel=$!
 wait $arm
