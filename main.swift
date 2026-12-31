@@ -55,6 +55,25 @@ enum Capture {
     }
 }
 
+enum Updates {
+    static let releases = URL(string: "https://github.com/JoesHage/20-20-20-vision/releases")!
+    static let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+
+    static func isNewer(_ version: String, than other: String) -> Bool {
+        version.compare(other, options: .numeric) == .orderedDescending
+    }
+
+    static func latestVersion() async throws -> String {
+        var request = URLRequest(url: releases.appending(path: "latest"), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        request.httpMethod = "HEAD"
+        // GitHub redirects this page to the newest release, so the final URL ends in its tag.
+        let (_, response) = try await URLSession.shared.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              let tag = response.url?.lastPathComponent, tag.hasPrefix("v") else { throw URLError(.badServerResponse) }
+        return String(tag.dropFirst())
+    }
+}
+
 enum Chime {
     static let start = NSSound(data: wav([523.25, 392.0]))
     static let end = NSSound(data: wav([392.0, 523.25]))
@@ -256,6 +275,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var timer: Timer?
     private var paused = false
     private var welcoming = false
+    private var checkingForUpdates = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let menu = NSMenu()
@@ -316,21 +336,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.removeAllItems()
         let minutes = Int(((timer?.fireDate.timeIntervalSinceNow ?? 0) / 60).rounded(.up))
         menu.addItem(withTitle: paused ? "Paused" : "Next break in \(minutes) min", action: nil, keyEquivalent: "")
+            .image = NSImage(systemSymbolName: "clock", accessibilityDescription: nil)
         menu.addItem(.separator())
-        add("Take a Break Now", #selector(breakNow), to: menu)
-        add(paused ? "Resume" : "Pause", #selector(togglePause), to: menu)
-        add("Soft Sound", #selector(toggleSound), to: menu).state =
+        add("Take a Break Now", "eyes", #selector(breakNow), to: menu)
+        add(paused ? "Resume" : "Pause", paused ? "play" : "pause", #selector(togglePause), to: menu)
+        add("Soft Sound", "speaker.wave.2", #selector(toggleSound), to: menu).state =
             UserDefaults.standard.bool(forKey: "sound") ? .on : .off
-        add("Launch at Login", #selector(toggleLogin), to: menu).state =
+        add("Launch at Login", "power", #selector(toggleLogin), to: menu).state =
             SMAppService.mainApp.status == .enabled ? .on : .off
         menu.addItem(.separator())
+        let updates = add("Check for Updates…", "arrow.down.circle", #selector(checkForUpdates), to: menu)
+        if checkingForUpdates {
+            updates.title = "Checking for Updates…"
+            updates.action = nil
+        }
         menu.addItem(withTitle: "Quit Glance", action: #selector(NSApplication.terminate), keyEquivalent: "q")
+            .image = NSImage(systemSymbolName: "xmark.rectangle", accessibilityDescription: nil)
     }
 
     @discardableResult
-    private func add(_ title: String, _ action: Selector, to menu: NSMenu) -> NSMenuItem {
+    private func add(_ title: String, _ symbol: String, _ action: Selector, to menu: NSMenu) -> NSMenuItem {
         let item = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
         item.target = self
+        item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
         return item
     }
 
@@ -370,6 +398,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         paused.toggle()
         paused ? away() : restart()
         updateIcon()
+    }
+
+    @objc private func checkForUpdates() {
+        checkingForUpdates = true
+        Task { @MainActor in
+            let alert = NSAlert()
+            var updateAvailable = false
+            do {
+                let latest = try await Updates.latestVersion()
+                updateAvailable = Updates.isNewer(latest, than: Updates.current)
+                if updateAvailable {
+                    alert.messageText = "Glance \(latest) is available"
+                    alert.informativeText = "You have \(Updates.current). Download the new version, quit Glance, then replace the old app with it."
+                    alert.addButton(withTitle: "Download")
+                    alert.addButton(withTitle: "Later")
+                } else {
+                    alert.messageText = "Glance is up to date"
+                    alert.informativeText = "You have the latest version, \(Updates.current)."
+                }
+            } catch {
+                alert.messageText = "Couldn't check for updates"
+                alert.informativeText = error.localizedDescription
+            }
+            checkingForUpdates = false
+            NSApp.activate(ignoringOtherApps: true)
+            if alert.runModal() == .alertFirstButtonReturn, updateAvailable {
+                NSWorkspace.shared.open(Updates.releases.appending(path: "latest/download/Glance.zip"))
+            }
+        }
     }
 
     @objc private func toggleSound() {
